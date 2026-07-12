@@ -5,6 +5,15 @@
 export RK_ROOTFS_TYPE ?= "ext4"
 export RK_ROOTFS_EXTRAOPTS ?= "-F -i 8192 -b 4096"
 
+# update.img packaging symlinks bootloader/kernel deploy artifacts into IMGDEPLOYDIR.
+SSTATE_ALLOW_OVERLAP_FILES += " \
+    ${DEPLOY_DIR_IMAGE}/misc.img \
+    ${DEPLOY_DIR_IMAGE}/uboot.img \
+    ${DEPLOY_DIR_IMAGE}/loader.bin \
+    ${DEPLOY_DIR_IMAGE}/idblock.img \
+    ${DEPLOY_DIR_IMAGE}/boot.img \
+"
+
 IMAGE_POSTPROCESS_COMMAND:append = " rockchip_link_rootfs_image;"
 rockchip_link_rootfs_image() {
     ln -sf "${IMAGE_LINK_NAME}.${RK_ROOTFS_TYPE}" "${IMGDEPLOYDIR}/rootfs.img"

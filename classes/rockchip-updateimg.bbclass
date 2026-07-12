@@ -24,6 +24,7 @@ RK_UPDATEIMG_OPTIONAL_IMAGES ?= "trust.img"
 RK_UPDATEIMG_FLASH_IDBLOCK ?= "1"
 # Must match misc partition size in parameter (0x800 sectors x 512B = 1 MiB)
 RK_UPDATEIMG_MISC_SIZE_KB ?= "1024"
+RK_UPDATEIMG_CHECK_PARTITION_FIT ?= "1"
 RK_UPDATEIMG_FIXED_PARTITIONS ?= ""
 RK_UPDATEIMG_PACKAGE_IMAGES ?= "loader.bin idblock.img uboot.env uboot.img boot.img rootfs.img system.img vendor.img oem.img userdata.img recovery.img misc.img dtbo.img vbmeta.img parameter.img resource.img kernel.img"
 RK_UPDATEIMG_IDBLOCK_CANDIDATES ?= "idblock.img"
@@ -180,6 +181,61 @@ rockchip_updateimg_gen_parameter() {
     fi
 }
 
+rockchip_updateimg_parse_partition_size_sectors() {
+    part="$1"
+    param_file="$2"
+    line=$(grep -E "^CMDLINE:" "${param_file}" | tr ',' '\n' | grep -E "\\(${part}(:[^)]*)?\\)" | head -1)
+    if [ -z "${line}" ]; then
+        return 1
+    fi
+    size_hex=$(echo "${line}" | grep -oE '0x[0-9a-fA-F]+' | head -1)
+    if [ -z "${size_hex}" ]; then
+        return 1
+    fi
+    awk -v hex="${size_hex}" 'BEGIN { printf "%d\n", hex }'
+}
+
+rockchip_updateimg_check_partition_sizes() {
+    if [ "${RK_UPDATEIMG_CHECK_PARTITION_FIT}" != "1" ]; then
+        return
+    fi
+
+    cd "${IMGDEPLOYDIR}"
+    param="${IMAGE_LINK_NAME}.parameter"
+    if [ -L parameter ]; then
+        param=$(readlink -f parameter)
+    elif [ -f parameter ]; then
+        param=parameter
+    fi
+    if [ ! -f "${param}" ]; then
+        bbnote "Rockchip update.img: skip partition fit check, parameter file missing"
+        return
+    fi
+
+    for mapping in \
+        "uboot:uboot.img" \
+        "boot:boot.img" \
+        "misc:misc.img" \
+        "rootfs:rootfs.img" \
+    ; do
+        part="${mapping%%:*}"
+        img="${mapping#*:}"
+        if [ ! -e "${img}" ]; then
+            continue
+        fi
+        sectors=$(rockchip_updateimg_parse_partition_size_sectors "${part}" "${param}") || continue
+        if [ "${sectors}" -le 0 ]; then
+            continue
+        fi
+        max_bytes=$(awk -v s="${sectors}" 'BEGIN { printf "%d", s * 512 }')
+        file_size=$(stat -c%s "${img}" 2>/dev/null || stat -f%z "${img}")
+        if [ "${file_size}" -gt "${max_bytes}" ]; then
+            bbfatal "Rockchip update.img: ${img} is ${file_size} bytes but parameter partition '${part}' allows only ${max_bytes} bytes (${sectors} x 512B sectors). Enlarge '${part}' in RK_UPDATEIMG_PARAMETER_CMDLINE (e.g. boot: 0x10000=32MiB, 0x40000=128MiB) and move later partitions forward."
+        fi
+        bbnote "Rockchip update.img: ${img} (${file_size} bytes) fits in '${part}' (${max_bytes} bytes)"
+    done
+}
+
 rockchip_updateimg_prepare_misc() {
     cd "${IMGDEPLOYDIR}"
     if [ -f misc.img ] || [ -L misc.img ]; then
@@ -288,6 +344,7 @@ rockchip_updateimg_pack() {
 
     rockchip_updateimg_prepare_files || return
     rockchip_updateimg_gen_package_file
+    rockchip_updateimg_check_partition_sizes
 
     cd "${IMGDEPLOYDIR}"
     PSEUDO_DISABLED=1 ${STAGING_BINDIR_NATIVE}/afptool -pack ./ update.raw.img || bbfatal "afptool failed while packing Rockchip update.raw.img"

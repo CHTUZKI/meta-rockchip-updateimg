@@ -75,7 +75,21 @@ SPL+FIT 平台请将 `trust.img` 放入 `RK_UPDATEIMG_OPTIONAL_IMAGES`，不要�
 | `RK_UPDATEIMG_PARAMETER_MODE` | `gpt` | 从 WIC 镜像解析 GPT 分区生成 parameter |
 | `RK_UPDATEIMG_REQUIRED_IMAGES` | `loader.bin rootfs.img` | 缺失则构建失败 |
 | `RK_UPDATEIMG_OPTIONAL_IMAGES` | `trust.img` | 缺失仅警告 |
+| `RK_UPDATEIMG_MISC_SIZE_KB` | `1024` | 空 `misc.img` 大小（须与 parameter 中 misc 分区一致） |
+| `RK_UPDATEIMG_CHECK_PARTITION_FIT` | `1` | 打包前检查各 `.img` 是否超出 parameter 分区大小 |
 | `RK_UPDATEIMG_EXTRA_DEPENDS` | `virtual/bootloader:do_deploy` | 打包前额外 task 依赖 |
+
+## parameter 分区大小
+
+`RKDevTool` 会校验 `parameter` 中每个分区大小是否 ≥ 对应 `.img` 文件大小。常见错误：
+
+```
+ERROR:CheckPartitionSize-->boot part_size=33554432,2000000;file_size=42969088,28fa800
+```
+
+表示 `boot` 分区仅 32 MiB（`0x10000` 扇区 × 512B），而 `boot.img` 约 41 MiB。FIT 内核镜像通常需要 **64–128 MiB** 的 boot 分区，可参考 Firefly RK3562：`0x00040000@...(boot)` = 128 MiB。修改后须同步后移 `rootfs` 等后续分区的起始地址。
+
+启用 `RK_UPDATEIMG_CHECK_PARTITION_FIT = "1"`（默认）时，构建阶段会提前 `bbfatal`，避免烧录时才发现。
 
 ## WIC 缺图裁剪
 
