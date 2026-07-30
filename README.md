@@ -1,116 +1,103 @@
 # meta-rockchip-updateimg
 
-可复用的 Yocto layer，将标准镜像产物打包为 Rockchip `update.img`，供 RKDevTool / `upgrade_tool` 烧录。
+可复用的 Yocto layer：把 **标准 Yocto / meta-rockchip 产物** 打成 Rockchip `update.img`，供 RKDevTool / `upgrade_tool` 烧录。
 
 ## 职责边界
 
 | 组件 | 职责 |
 |------|------|
-| **BSP 层**（如 meta-rk3506b-custom） | U-Boot、内核、机器配置、WIC 分区模板 |
-| **本层** | `afptool` / `rkImageMaker` 工具链 + `update.img` 打包 |
+| **BSP**（meta-rockchip + 板级层） | 内核、U-Boot、`idbloader.img`、WIC 分区 |
+| **rkbin**（板级 bbappend 可选） | `boot_merger` → `loader.bin`（MiniLoader，仅烧录用） |
+| **本层** | `afptool` / `rkImageMaker` + `parameter` / `package-file` / `update.img` |
 
-## 目录结构
+本层**不**替代厂商 Ubuntu 整包；也不要求拷贝厂家 `MiniLoaderAll.bin`。MiniLoader 与 `ddr-*.bin` 同属开源 [rkbin](https://github.com/rockchip-linux/rkbin)。
+
+## 标准启动模型（meta-rockchip SPL）
 
 ```
-meta-rockchip-updateimg/
-├── conf/layer.conf
-├── classes/
-│   ├── rockchip-image.bbclass       # rootfs.img 链接、WIC 缺图自动裁剪
-│   └── rockchip-updateimg.bbclass   # parameter / package-file / update.img
-└── recipes-bsp/rk-binary/
-    ├── rk-binary-native.bb          # afptool（源码编译）+ rkImageMaker（预编译）
-    └── files/rkImageMaker
+烧录会话:  Maskrom ──DownloadBoot──► MiniLoader(loader.bin, rkbin)
+冷启动:    BootROM ──DownloadIDB──► idbloader.img (DDR TPL + SPL)
+                └──► u-boot.itb @ loader2
+                └──► rootfs (fitImage / extlinux)
 ```
+
+| 文件 | 来源 | 作用 |
+|------|------|------|
+| `loader.bin` | rkbin `boot_merger` | RKDevTool DownloadBoot / `rkImageMaker` 头；**不是** mainline 冷启动主体 |
+| `idblock.img` | 部署名常为 `idbloader.img` | 冷启动 IDB（`RK_UPDATEIMG_FLASH_IDBLOCK=1` 时写入） |
+| `uboot.img` | `u-boot.itb` 等 | U-Boot（常含 ATF/OP-TEE） |
+| `rootfs.img` | ext4 rootfs | 根文件系统 |
+
+**禁止**把 `idbloader.img` 当作 `loader.bin`（会 `ret=-9`）。  
+**禁止**让 `idblock.img` 变成 MiniLoader 副本（冷启动会挂）。
 
 ## 快速接入
 
 ```bitbake
-# conf/bblayers.conf
 BBLAYERS += "${TOPDIR}/../meta-rockchip-updateimg"
-
-# conf/layer.conf（BSP 层）
-LAYERDEPENDS_my-bsp = "core rockchip-updateimg"
 ```
 
 ```bitbake
-# recipes-core/images/my-image.bb
 inherit core-image
 inherit rockchip-updateimg
 
 IMAGE_FSTYPES += "wic ext4"
 
 RK_UPDATEIMG_SOC = "auto"
-RK_UPDATEIMG_REQUIRED_IMAGES = "loader.bin uboot.img boot.img rootfs.img"
+RK_UPDATEIMG_FLASH_IDBLOCK = "1"
+RK_UPDATEIMG_REQUIRED_IMAGES = "loader.bin idblock.img uboot.img rootfs.img"
 ```
 
-> **RK3506 芯片标识**：`loader.bin` 内 tag 为 **`350F`**（非 `RK35`）。请保持 `RK_UPDATEIMG_SOC = "auto"`（从 loader 自动读取），或显式设为 `"350F"`。误用 `RK35` 会导致 RKDevTool `CheckChip: Chip is not match`。
+板级需部署 MiniLoader（示例：`rockchip-rkbin` + `boot_merger`）以及 U-Boot 的 `idbloader.img` / `u-boot.itb`。
 
-## 启动链说明
+> **RK3506**：loader 内 SoC tag 为 **`350F`**。保持 `RK_UPDATEIMG_SOC = "auto"`，勿写 `RK35`。
 
-Rockchip 有两种常见打包方式：
+## GPT + New IDB（RK3588）
 
-1. **Miniloader**：`loader.bin` + `uboot.img` + `trust.img`（独立 ATF/TEE）
-2. **U-Boot SPL + FIT**（RK3506 等）：`trust` 已打入 `uboot.img`，**不需要**单独 `trust.img`
+`RK3588MINIALL.ini` 含 `NEWIDB=true`，IDB 约在扇区 `0x6AC`。若 parameter 仍声明 `loader1@0x40`，RKDevTool 会报：
 
-SPL+FIT 平台请将 `trust.img` 放入 `RK_UPDATEIMG_OPTIONAL_IMAGES`，不要写入 `RK_UPDATEIMG_REQUIRED_IMAGES`。
+`loader1 at 0x40 is front of idblock ... destroied`
+
+本层在 `FLASH_IDBLOCK=1` 时会：
+
+- 从 parameter **去掉** `loader1` / 起始 `< 0x6AC` 的分区
+- 仅通过 package-file 的 **`idblock`** 写入 `idbloader`
+- `loader2` / `rootfsA` 等仍按 WIC GPT 烧录
+
+这与用 `dd` 写整盘 `.wic`（idbloader 在 0x40）是两条合法路径；`update.img` + New IDB MiniLoader 必须走 DownloadIDB。
 
 ## 关于 `RK_UPDATEIMG_OS_TYPE = "androidos"`
 
-**这不代表你在构建 Android 系统。** 该变量仅传给 `rkImageMaker`，作为 `update.img` 容器的格式标记。
-
-- `rkImageMaker` 只接受 `-os_type:RKOS|ANDROIDOS`，**没有** `linux` 选项
-- 设为 `linux` 会导致 `Error: Get image version failed!` 打包失败
-- Rockchip 官方 Linux SDK 的 `mkupdate.sh` 同样使用 `-os_type:androidos`
-- 实际 rootfs 仍是 Yocto Linux（ext4 + 标准用户态），与 Android 无关
-
-若需修改，仅可在 `RKOS` 与 `ANDROIDOS`（或 `androidos`）之间选择；`androidos` 是生态内验证最广的默认值。
+只表示 `rkImageMaker` 容器格式（仅接受 `RKOS|ANDROIDOS`），**不是** Android 系统。官方 Linux SDK 同样使用 `androidos`。
 
 ## 主要变量
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
 | `RK_UPDATEIMG_ENABLE` | `1` | 是否生成 update.img |
-| `RK_UPDATEIMG_SOC` | `auto` | SoC 标识；RK3506 从 loader 读为 **`350F`**（勿用 `RK35`） |
-| `RK_UPDATEIMG_OS_TYPE` | `androidos` | rkImageMaker 容器格式（非 Android 系统，见上文） |
-| `RK_UPDATEIMG_PARAMETER_MODE` | `gpt` | 从 WIC 镜像解析 GPT 分区生成 parameter |
-| `RK_UPDATEIMG_REQUIRED_IMAGES` | `loader.bin rootfs.img` | 缺失则构建失败 |
-| `RK_UPDATEIMG_OPTIONAL_IMAGES` | `trust.img` | 缺失仅警告 |
-| `RK_UPDATEIMG_MISC_SIZE_KB` | `1024` | 空 `misc.img` 大小（须与 parameter 中 misc 分区一致） |
-| `RK_UPDATEIMG_CHECK_PARTITION_FIT` | `1` | 打包前检查各 `.img` 是否超出 parameter 分区大小 |
-| `RK_UPDATEIMG_EXTRA_DEPENDS` | `virtual/bootloader:do_deploy` | 打包前额外 task 依赖 |
+| `RK_UPDATEIMG_SOC` | `auto` | 从 MiniLoader 偏移 21 读；RK3506=`350F`，RK3588=`3588` |
+| `RK_UPDATEIMG_FLASH_IDBLOCK` | `1` | 用 `idblock` 写冷启动 IDB |
+| `RK_UPDATEIMG_IDBLOCK_CANDIDATES` | `idbloader.img idblock.img` | 优先 meta-rockchip SPL 名 |
+| `RK_UPDATEIMG_PARAMETER_MODE` | `gpt` | 从 WIC GPT 生成 parameter |
+| `RK_UPDATEIMG_REQUIRED_IMAGES` | `loader.bin rootfs.img` | 缺失则失败 |
+| `RK_UPDATEIMG_OPTIONAL_IMAGES` | `trust.img` | 缺失仅提示 |
+| `RK_UPDATEIMG_CHECK_PARTITION_FIT` | `1` | 镜像是否塞进分区 |
 
-## parameter 分区大小
-
-`RKDevTool` 会校验 `parameter` 中每个分区大小是否 ≥ 对应 `.img` 文件大小。常见错误：
-
-```
-ERROR:CheckPartitionSize-->boot part_size=33554432,2000000;file_size=42969088,28fa800
-```
-
-表示 `boot` 分区仅 32 MiB（`0x10000` 扇区 × 512B），而 `boot.img` 约 41 MiB。FIT 内核镜像通常需要 **64–128 MiB** 的 boot 分区，可参考 Firefly RK3562：`0x00040000@...(boot)` = 128 MiB。修改后须同步后移 `rootfs` 等后续分区的起始地址。
-
-启用 `RK_UPDATEIMG_CHECK_PARTITION_FIT = "1"`（默认）时，构建阶段会提前 `bbfatal`，避免烧录时才发现。
-
-## WIC 缺图裁剪
-
-`rockchip-image.bbclass` 在 `do_fixup_wks` 阶段检查 WIC 模板中引用的 `.img` 文件；若 deploy 目录中不存在（如 SPL+FIT 无 `trust.img`），自动从模板删除对应分区行。
-
-## 工具来源
-
-- **afptool**：从 [neo-technologies/rockchip-mkbootimg](https://github.com/neo-technologies/rockchip-mkbootimg) 源码编译
-- **rkImageMaker**：Rockchip SDK 预编译二进制（无官方开源版），随层分发
-- **rkbin 辅助工具**：`boot_merger`、`upgrade_tool` 等从 [rockchip-linux/rkbin](https://github.com/rockchip-linux/rkbin) 安装（可选）
+默认 `RK_UPDATEIMG_PARTITION_IMAGE_MAP` 已覆盖 `rockchip.wks` 的 `loader1`/`loader2`/`rootfsA` 等名。
 
 ## 输出
 
 ```
 tmp/deploy/images/<MACHINE>/
-├── <image>.update.img
-├── update.img          # 符号链接
-├── *.wic
+├── update.img
+├── *.update.img
+├── *.wic / *.wic.bmap
+├── idbloader.img / u-boot.itb / loader.bin
 └── *.ext4
 ```
 
-## 兼容性
+## 工具
 
-`LAYERSERIES_COMPAT_rockchip-updateimg = "kirkstone ..."`
+- **afptool**：neo-technologies/rockchip-mkbootimg
+- **rkImageMaker**：Rockchip SDK 预编译二进制
+- **rkbin**：MiniLoader / DDR 二进制来源（板级部署）

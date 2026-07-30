@@ -1,4 +1,22 @@
-# Pack Yocto deploy artifacts into Rockchip update.img (RKDevTool / upgrade_tool).
+# Pack standard Yocto / meta-rockchip deploy artifacts into Rockchip update.img
+# (RKDevTool / upgrade_tool).
+#
+# Two early-boot models (board chooses via RK_UPDATEIMG_FLASH_IDBLOCK):
+#
+# A) Official-like (FLASH_IDBLOCK=0, typical RK3588 + New IDB MiniLoader):
+#    loader.bin MiniLoader installs its own IDB during upgrade (like vendor
+#    Ubuntu packages that have no "idblock" line). Then loads uboot @ 0x4000.
+#    Set RK_UPDATEIMG_OMIT_BEFORE so GPT does not list loader1@0x40.
+#
+# B) Mainline SPL IDB (FLASH_IDBLOCK=1):
+#    package-file "idblock" writes idbloader.img via DownloadIDB.
+#
+# Common:
+#   loader.bin = rkbin MiniLoader (LDR ) — rkImageMaker / DownloadBoot
+#   uboot.img  = u-boot.itb / u-boot.img
+#   rootfs.img = rootfs (fitImage / extlinux often inside)
+#
+# Never use idbloader.img as loader.bin (RKDevTool ret=-9).
 
 inherit rockchip-image
 
@@ -21,22 +39,57 @@ RK_UPDATEIMG_MTD_PARTITIONS ?= ""
 RK_UPDATEIMG_EXTRA_DEPENDS ?= "virtual/bootloader:do_deploy"
 RK_UPDATEIMG_REQUIRED_IMAGES ?= "loader.bin rootfs.img"
 RK_UPDATEIMG_OPTIONAL_IMAGES ?= "trust.img"
+# 1 = write cold-boot IDB via package-file "idblock" (mainline idbloader).
+# 0 = official-like: MiniLoader programs IDB itself (no idblock line).
 RK_UPDATEIMG_FLASH_IDBLOCK ?= "1"
+# Omit GPT partitions with start < this sector from parameter (hex). Independent
+# of FLASH_IDBLOCK. Use with New IDB MiniLoader so loader1@0x40 is not listed
+# (RKDevTool: "loader1 at 0x40 is front of idblock at 0x6AC"). Empty = off
+# unless FLASH_IDBLOCK=1 (then defaults to RK_UPDATEIMG_NEW_IDB_START).
+RK_UPDATEIMG_OMIT_BEFORE ?= ""
 # Must match misc partition size in parameter (0x800 sectors x 512B = 1 MiB)
 RK_UPDATEIMG_MISC_SIZE_KB ?= "1024"
 RK_UPDATEIMG_CHECK_PARTITION_FIT ?= "1"
 RK_UPDATEIMG_FIXED_PARTITIONS ?= ""
 RK_UPDATEIMG_PACKAGE_IMAGES ?= "loader.bin idblock.img uboot.env uboot.img boot.img rootfs.img system.img vendor.img oem.img userdata.img recovery.img misc.img dtbo.img vbmeta.img parameter.img resource.img kernel.img"
-RK_UPDATEIMG_IDBLOCK_CANDIDATES ?= "idblock.img"
-RK_UPDATEIMG_PARTITION_IMAGE_MAP ?= "root:rootfs.img rootfs:rootfs.img system:rootfs.img system_a:rootfs.img system_b:rootfs.img uboot-env:uboot.env backup:RESERVED"
+# Prefer meta-rockchip SPL image name, then legacy idblock.img
+RK_UPDATEIMG_IDBLOCK_CANDIDATES ?= "idbloader.img idblock.img"
+# GPT names to drop / mark RESERVED when omitting early partitions.
+RK_UPDATEIMG_IDBLOCK_SKIP_PARTS ?= "loader1 idb idblock"
+RK_UPDATEIMG_NEW_IDB_START ?= "0x6AC"
+# Default map covers meta-rockchip rockchip.wks partition names.
+RK_UPDATEIMG_PARTITION_IMAGE_MAP ?= "\
+root:rootfs.img \
+rootfs:rootfs.img \
+rootfsA:rootfs.img \
+system:rootfs.img \
+system_a:rootfs.img \
+system_b:rootfs.img \
+loader1:idblock.img \
+loader2:uboot.img \
+uboot:uboot.img \
+uboot-env:uboot.env \
+uboot_env:RESERVED \
+v_storage:RESERVED \
+reserved:RESERVED \
+reserved1:RESERVED \
+reserved2:RESERVED \
+atf:RESERVED \
+backup:RESERVED \
+"
 RK_UPDATEIMG_LOADER_CANDIDATES ?= "loader.bin MiniLoaderAll.bin mini_loader.bin"
-RK_UPDATEIMG_UBOOT_CANDIDATES ?= "uboot.img u-boot.img uboot-${MACHINE}.img u-boot-${MACHINE}.img ${UBOOT_SYMLINK} ${UBOOT_BINARY}"
+RK_UPDATEIMG_UBOOT_CANDIDATES ?= "u-boot.itb uboot.img u-boot.img uboot-${MACHINE}.img u-boot-${MACHINE}.img ${UBOOT_SYMLINK} ${UBOOT_BINARY}"
 RK_UPDATEIMG_BOOT_CANDIDATES ?= "boot.img zboot.img"
 RK_UPDATEIMG_TRUST_CANDIDATES ?= "trust.img trust.bin"
 RK_UPDATEIMG_ROOTFS_CANDIDATES ?= "${IMAGE_LINK_NAME}.${RK_UPDATEIMG_ROOTFS_TYPE} ${IMAGE_NAME}${IMAGE_NAME_SUFFIX}.${RK_UPDATEIMG_ROOTFS_TYPE} rootfs.img rootfs.${RK_UPDATEIMG_ROOTFS_TYPE}"
 RK_UPDATEIMG_WIC_CANDIDATES ?= "${IMAGE_LINK_NAME}.${RK_UPDATEIMG_IMAGE_TYPE} ${IMAGE_NAME}${IMAGE_NAME_SUFFIX}.${RK_UPDATEIMG_IMAGE_TYPE}"
 RK_UPDATEIMG_OUTPUT ?= "${IMAGE_LINK_NAME}.update.img"
 RK_UPDATEIMG_LINK_NAME ?= "update.img"
+
+rockchip_updateimg_hex_to_dec() {
+    # bash/printf understand 0x...; busybox awk often treats "0x6AC" as 0
+    printf "%d" "$1"
+}
 
 rockchip_updateimg_find_file() {
     result_var="$1"
@@ -71,8 +124,15 @@ rockchip_updateimg_link_file() {
         return 1
     fi
     resolved=$(realpath "${source_path}") || return 1
-    rel_path=$(realpath --relative-to="${IMGDEPLOYDIR}" "${resolved}") || return 1
-    ln -sf "${rel_path}" "${IMGDEPLOYDIR}/${link_name}"
+    mkdir -p "${IMGDEPLOYDIR}"
+    imgdeploy_real=$(realpath "${IMGDEPLOYDIR}")
+    # Prefer same-dir basename symlink; otherwise copy. Avoid brittle
+    # ../../ relative links that break after files are installed to deploy/.
+    if [ "$(dirname "${resolved}")" = "${imgdeploy_real}" ]; then
+        ln -sf "$(basename "${resolved}")" "${IMGDEPLOYDIR}/${link_name}"
+    else
+        cp -L "${resolved}" "${IMGDEPLOYDIR}/${link_name}"
+    fi
 }
 
 rockchip_updateimg_resolve_partition_image() {
@@ -162,14 +222,41 @@ rockchip_updateimg_gen_parameter() {
         done
 
         if [ "${RK_UPDATEIMG_PARAMETER_MODE}" = "gpt" ]; then
+            omit_before=0
+            do_omit=0
+            if [ -n "${RK_UPDATEIMG_OMIT_BEFORE}" ]; then
+                omit_before=$(rockchip_updateimg_hex_to_dec "${RK_UPDATEIMG_OMIT_BEFORE}")
+                do_omit=1
+            elif [ "${RK_UPDATEIMG_FLASH_IDBLOCK}" = "1" ]; then
+                omit_before=$(rockchip_updateimg_hex_to_dec "${RK_UPDATEIMG_NEW_IDB_START}")
+                do_omit=1
+            fi
             sgdisk -p "${disk_image}" | grep -E "^ +[0-9]" | while read line; do
                 name=$(echo ${line} | awk '{print $7}')
                 start=$(echo ${line} | awk '{print $2}')
                 end=$(echo ${line} | awk '{print $3}')
                 size=$(expr ${end} - ${start} + 1)
-                if [ -n "${name}" ] && [ -n "${start}" ] && [ -n "${size}" ]; then
-                    printf "0x%08x@0x%08x(%s)," ${size} ${start} ${name} >> "${out}"
+                if [ -z "${name}" ] || [ -z "${start}" ] || [ -z "${size}" ]; then
+                    continue
                 fi
+                if [ "${do_omit}" = "1" ]; then
+                    skip_part=0
+                    for skip in ${RK_UPDATEIMG_IDBLOCK_SKIP_PARTS}; do
+                        if [ "${name}" = "${skip}" ]; then
+                            skip_part=1
+                            break
+                        fi
+                    done
+                    if [ "${skip_part}" = "1" ]; then
+                        bbnote "Rockchip update.img: omit '${name}' from parameter (early/IDB skip)"
+                        continue
+                    fi
+                    if [ "${omit_before}" -gt 0 ] && [ "${start}" -lt "${omit_before}" ]; then
+                        bbnote "Rockchip update.img: omit '${name}'@${start} from parameter (before ${omit_before})"
+                        continue
+                    fi
+                fi
+                printf "0x%08x@0x%08x(%s)," ${size} ${start} ${name} >> "${out}"
             done
         fi
         echo >> "${out}"
@@ -192,7 +279,7 @@ rockchip_updateimg_parse_partition_size_sectors() {
     if [ -z "${size_hex}" ]; then
         return 1
     fi
-    awk -v hex="${size_hex}" 'BEGIN { printf "%d\n", hex }'
+    awk -v hex="${size_hex}" 'BEGIN { printf "%d\n", strtonum(hex) }' 2>/dev/null || printf "%d" "${size_hex}"
 }
 
 rockchip_updateimg_check_partition_sizes() {
@@ -214,9 +301,11 @@ rockchip_updateimg_check_partition_sizes() {
 
     for mapping in \
         "uboot:uboot.img" \
+        "loader2:uboot.img" \
         "boot:boot.img" \
         "misc:misc.img" \
         "rootfs:rootfs.img" \
+        "rootfsA:rootfs.img" \
     ; do
         part="${mapping%%:*}"
         img="${mapping#*:}"
@@ -256,13 +345,13 @@ rockchip_updateimg_prepare_files() {
     fi
     rockchip_updateimg_find_file uboot_src ${RK_UPDATEIMG_UBOOT_CANDIDATES}
     if [ -z "${uboot_src}" ] || [ ! -e "${uboot_src}" ]; then
-        uboot_src=$(ls -1 "${DEPLOY_DIR_IMAGE}"/uboot*.img "${DEPLOY_DIR_IMAGE}"/u-boot*.img 2>/dev/null | head -1)
+        uboot_src=$(ls -1 "${DEPLOY_DIR_IMAGE}"/uboot*.img "${DEPLOY_DIR_IMAGE}"/u-boot*.img "${DEPLOY_DIR_IMAGE}"/u-boot*.itb 2>/dev/null | head -1)
     fi
     rockchip_updateimg_find_file boot_src ${RK_UPDATEIMG_BOOT_CANDIDATES}
     rockchip_updateimg_find_file trust_src ${RK_UPDATEIMG_TRUST_CANDIDATES}
     rockchip_updateimg_find_file idblock_src ${RK_UPDATEIMG_IDBLOCK_CANDIDATES}
     if [ -z "${idblock_src}" ] || [ ! -e "${idblock_src}" ]; then
-        idblock_src=$(ls -1 "${DEPLOY_DIR_IMAGE}"/idblock.img-* 2>/dev/null | head -1)
+        idblock_src=$(ls -1 "${DEPLOY_DIR_IMAGE}"/idbloader.img* "${DEPLOY_DIR_IMAGE}"/idblock.img* 2>/dev/null | head -1)
     fi
     rockchip_updateimg_find_file rootfs_src ${RK_UPDATEIMG_ROOTFS_CANDIDATES}
 
@@ -287,6 +376,40 @@ rockchip_updateimg_prepare_files() {
         fi
     done
 
+    # RKDevTool DownloadBoot requires MiniLoader ("LDR "/"BOOT"), not U-Boot idbloader.
+    if [ -e loader.bin ]; then
+        loader_magic=$(dd if=loader.bin bs=4 count=1 2>/dev/null || true)
+        case "${loader_magic}" in
+            "LDR "|"BOOT")
+                bbnote "Rockchip update.img: loader.bin is MiniLoader (DownloadBoot only), magic='${loader_magic}'"
+                ;;
+            *)
+                if [ "${RK_UPDATEIMG_STRICT}" = "1" ]; then
+                    bbfatal "loader.bin magic '${loader_magic}' is not a Rockchip MiniLoader (expected 'LDR ' or 'BOOT'). Do not use idbloader.img as update.img bootloader — pack MiniLoader via rkbin boot_merger."
+                else
+                    bbwarn "loader.bin magic '${loader_magic}' is not a Rockchip MiniLoader; RKDevTool may fail with create image object failed / ret=-9"
+                fi
+                ;;
+        esac
+    fi
+
+    # Cold-boot IDB must be SPL idbloader (RKNS/RKSS/...), never MiniLoader.
+    if [ "${RK_UPDATEIMG_FLASH_IDBLOCK}" = "1" ] && [ -e idblock.img ]; then
+        idb_magic=$(dd if=idblock.img bs=4 count=1 2>/dev/null || true)
+        case "${idb_magic}" in
+            "LDR "|"BOOT")
+                if [ "${RK_UPDATEIMG_STRICT}" = "1" ]; then
+                    bbfatal "idblock.img magic '${idb_magic}' looks like MiniLoader. Cold boot IDB must be idbloader.img (meta-rockchip SPL), not loader.bin."
+                else
+                    bbwarn "idblock.img magic '${idb_magic}' looks like MiniLoader; cold boot will likely fail"
+                fi
+                ;;
+            *)
+                bbnote "Rockchip update.img: idblock.img is cold-boot IDB/SPL (from idbloader), magic='${idb_magic}'"
+                ;;
+        esac
+    fi
+
     for image_name in ${RK_UPDATEIMG_REQUIRED_IMAGES}; do
         if [ ! -f "${image_name}" ] && [ ! -L "${image_name}" ]; then
             if [ "${RK_UPDATEIMG_STRICT}" = "1" ]; then
@@ -310,7 +433,17 @@ rockchip_updateimg_gen_package_file() {
     out="${IMAGE_LINK_NAME}.package-file"
     ln -sf "${out}" package-file
 
+    omit_early=0
+    if [ -n "${RK_UPDATEIMG_OMIT_BEFORE}" ] || [ "${RK_UPDATEIMG_FLASH_IDBLOCK}" = "1" ]; then
+        omit_early=1
+    fi
+
     printf '# IMAGE_NAME: %s\n' "${RK_UPDATEIMG_OUTPUT}" > "${out}"
+    if [ "${RK_UPDATEIMG_FLASH_IDBLOCK}" = "1" ]; then
+        printf '# cold-boot IDB: idblock=idbloader (DownloadIDB)\n' >> "${out}"
+    else
+        printf '# cold-boot IDB: MiniLoader self-program (official-like, no idblock)\n' >> "${out}"
+    fi
     printf 'package-file\tpackage-file\n' >> "${out}"
     printf 'bootloader\tloader.bin\n' >> "${out}"
     if [ "${RK_UPDATEIMG_FLASH_IDBLOCK}" = "1" ]; then
@@ -327,6 +460,14 @@ rockchip_updateimg_gen_package_file() {
     grep -oE '\([^)^:]*' parameter | tr -d '(' | sed 's/:grow$//' | while read name; do
         [ -n "${name}" ] || continue
         image=$(rockchip_updateimg_resolve_partition_image "${name}")
+        if [ "${omit_early}" = "1" ]; then
+            for skip in ${RK_UPDATEIMG_IDBLOCK_SKIP_PARTS}; do
+                if [ "${name}" = "${skip}" ]; then
+                    image="RESERVED"
+                    break
+                fi
+            done
+        fi
         if [ "${image}" = "RESERVED" ]; then
             printf '%s\tRESERVED\n' "${name}" >> "${out}"
         elif [ -r "${image}" ] || [ -L "${image}" ]; then
@@ -357,6 +498,7 @@ rockchip_updateimg_pack() {
     PSEUDO_DISABLED=1 ${STAGING_BINDIR_NATIVE}/rkImageMaker -RK${soc} loader.bin update.raw.img "${RK_UPDATEIMG_OUTPUT}" -os_type:${RK_UPDATEIMG_OS_TYPE} || bbfatal "rkImageMaker failed while creating ${RK_UPDATEIMG_OUTPUT}"
     ln -sf "${RK_UPDATEIMG_OUTPUT}" "${RK_UPDATEIMG_LINK_NAME}"
     rm -f update.raw.img
+    bbnote "Rockchip update.img: packed ${RK_UPDATEIMG_OUTPUT} (SoC=${soc}, FLASH_IDBLOCK=${RK_UPDATEIMG_FLASH_IDBLOCK})"
 }
 
 rockchip_updateimg_cleanup() {
