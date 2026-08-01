@@ -282,6 +282,23 @@ rockchip_updateimg_parse_partition_size_sectors() {
     awk -v hex="${size_hex}" 'BEGIN { printf "%d\n", strtonum(hex) }' 2>/dev/null || printf "%d" "${size_hex}"
 }
 
+# afptool / RKDevTool use uint32 sizes; blobs >= 4GiB silently wrap and truncate on flash.
+RK_UPDATEIMG_MAX_BLOB_BYTES ?= "4294967295"
+
+rockchip_updateimg_check_blob_uint32_limit() {
+    cd "${IMGDEPLOYDIR}"
+    limit=${RK_UPDATEIMG_MAX_BLOB_BYTES}
+    for img in loader.bin idblock.img uboot.img boot.img trust.img misc.img rootfs.img; do
+        if [ ! -e "${img}" ]; then
+            continue
+        fi
+        file_size=$(stat -c%s "${img}" 2>/dev/null || stat -f%z "${img}")
+        if [ "${file_size}" -gt "${limit}" ]; then
+            bbfatal "Rockchip update.img: ${img} is ${file_size} bytes (>${limit}). afptool/RKDevTool truncate partition blobs at 4GiB (uint32); flash would succeed but corrupt the FS. Keep each packaged image under 4GiB (e.g. SCP large models after boot)."
+        fi
+    done
+}
+
 rockchip_updateimg_check_partition_sizes() {
     if [ "${RK_UPDATEIMG_CHECK_PARTITION_FIT}" != "1" ]; then
         return
@@ -485,6 +502,7 @@ rockchip_updateimg_pack() {
 
     rockchip_updateimg_prepare_files || return
     rockchip_updateimg_gen_package_file
+    rockchip_updateimg_check_blob_uint32_limit
     rockchip_updateimg_check_partition_sizes
 
     cd "${IMGDEPLOYDIR}"
